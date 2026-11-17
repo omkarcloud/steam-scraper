@@ -3,7 +3,7 @@ discussion topics, the Workshop (browse, item details, collections) —
 steamcommunity.com server-rendered pages plus the keyless
 ISteamRemoteStorage published-file POSTs."""
 import html as _html
-import json
+import fastjson
 import re
 
 from steam import fetch, refs
@@ -52,7 +52,7 @@ def guides(game, sort="trending", query=None, category=None, page=1, language=No
     hover = {}
     for raw in _HOVER_RE.findall(html_text):
         try:
-            data = json.loads(raw)
+            data = fastjson.loads(raw)
             hover[str(data.get("id"))] = data
         except ValueError:
             continue

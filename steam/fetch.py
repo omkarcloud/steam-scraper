@@ -28,10 +28,22 @@ Surfaces:
                                with `x-valve-request-type: queryAction`;
                                prices follow the exit country, so a
                                `country` other than the pod's own egress is
-                               served through a residential exit pinned to it
+                               served through an exit pinned to it: that
+                               country's gateway exit where one exists
+                               (config.STEAM_COUNTRY_EXIT, 2026-11-11), a
+                               residential exit otherwise or once the
+                               gateway drew a 429 / kept failing
   market_json(path, params)    the legacy market JSON (search/render,
                                priceoverview, appfilters, recent) with the
                                per-thread 429 fallback exit
+
+429 fallback (every surface above, per thread): own IP -> the shared gateway
+exit (config.STEAM_FALLBACK_EXIT = "gateway", exit_gateway.py; since
+2026-11-11, the numbers are in config.py's Steam block) -> a residential
+exit (config.STEAM_FALLBACK_PROXY_COUNTRY) when the gateway answers 429
+too, config.STEAM_DIRECT_COOLDOWN seconds each; a call the gateway keeps
+failing without a 429 makes its last transport retry on the residential
+exit, for that call only.
 
 Age gate: app pages redirect to /agecheck/ for mature titles unless the
 birthtime / lastagecheckage / wants_mature_content cookies are present; the
@@ -53,6 +65,7 @@ Failure taxonomy (scraper_errors, mapped to HTTP by route_glue):
   SteamNotFound       entity does not exist / is private        — never retried
 """
 import json
+import fastjson
 import os
 import sys
 import threading
@@ -63,7 +76,9 @@ from concurrent.futures import ThreadPoolExecutor
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import config
+import egress
 from scraper_errors import BadRequest, Blocked, NotFound, UpstreamError
+from scraper_utils import debug, sessions
 
 STORE = "https://store.steampowered.com"
 WEBAPI = "https://api.steampowered.com"
@@ -75,12 +90,13 @@ FANOUT_WORKERS = 8
 
 AGE_COOKIES = {"birthtime": "0", "lastagecheckage": "1-0-1970", "wants_mature_content": "1",
                "Steam_Language": "english"}
+# Accept-Language is not here: every session sets it from its exit
+# (_new_session: egress.accept_language(proxy)), so a market call pinned to a
+# German exit announces de-DE.
 JSON_HEADERS = {"accept": "application/json, text/javascript, */*; q=0.01",
-                "accept-language": "en-US,en;q=0.9",
                 "x-requested-with": "XMLHttpRequest"}
-PAGE_HEADERS = {"accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-                "accept-language": "en-US,en;q=0.9"}
-MARKET_ACTION_HEADERS = {"accept": "application/json", "accept-language": "en-US,en;q=0.9",
+PAGE_HEADERS = {"accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"}
+MARKET_ACTION_HEADERS = {"accept": "application/json",
                          "x-valve-request-type": "queryAction"}
 
 
@@ -125,10 +141,10 @@ def _proxies():
 
 
 def _new_session(proxy):
-    from curl_cffi import requests as curl_requests
-    sess = curl_requests.Session(impersonate=IMPERSONATE)
-    if proxy:
-        sess.proxies = {"http": proxy, "https": proxy}
+    # None (direct), a proxy URL, or the gateway exit ("gateway": egress.new_session
+    # hands out exit_gateway's look-alike)
+    sess = egress.new_session(proxy, impersonate=IMPERSONATE)
+    sess.headers["accept-language"] = egress.accept_language(proxy)   # the exit's language
     return sess
 
 
@@ -145,46 +161,58 @@ def session(key="default", proxy=None):
 
 def drop_session(key="default"):
     sess = _sessions().pop(key, None)
-    if sess is not None:
-        try:
-            sess.close()
-        except Exception:
-            pass
+    sessions.close_quietly(sess)
 
 
 def dump_debug(name, text):
     """Write a raw response to $STEAM_DEBUG_DIR/<name>.txt."""
-    dbg = os.environ.get("STEAM_DEBUG_DIR", "")
-    if dbg and text:
-        try:
-            os.makedirs(dbg, exist_ok=True)
-            with open(os.path.join(dbg, name + ".txt"), "w") as f:
-                f.write(text)
-        except OSError:
-            pass
+    debug.dump("STEAM_DEBUG_DIR", name, text)
 
 
 # ---- generic GET with retries -------------------------------------------------------
 
 _fallback_lock = threading.Lock()
 _fallback_until = {}    # thread ident -> time its direct egress may be retried
-FALLBACK_ROTATIONS = 2  # fresh exits tried after the first fallback exit also answers 429
+_fallback_step = {}     # thread ident -> the fallback step it rides until then (1 = the first of config.steam_fallback_exits())
+FALLBACK_ROTATIONS = 2  # fresh exits tried after the last fallback step also answers 429
+
+
+def _fallback_step_now():
+    """The calling thread's fallback step: 0 = the configured exit (the
+    server's own IP), 1, 2 = config.steam_fallback_proxy(step) while its
+    cooldown runs."""
+    ident = threading.get_ident()
+    until = _fallback_until.get(ident, 0.0)
+    return _fallback_step.get(ident, 1) if until and time.time() < until else 0
 
 
 def _on_fallback():
-    until = _fallback_until.get(threading.get_ident(), 0.0)
-    return bool(until) and time.time() < until
+    return bool(_fallback_step_now())
 
 
-def _enter_fallback(rotate=False):
-    """Move the calling thread to a residential exit for
-    STEAM_DIRECT_COOLDOWN seconds (a fresh one when `rotate`). False when
-    no fallback is configured."""
-    proxy = config.steam_fallback_proxy()
-    if not proxy:
+def _gateway_step(step):
+    """True when fallback step `step` is the gateway exit with another exit
+    configured behind it."""
+    exits = config.steam_fallback_exits()
+    return 0 < step < len(exits) and bool(config.gateway_exit(exits[step - 1]))
+
+
+def _enter_fallback():
+    """A 429: move the calling thread one fallback step down for
+    STEAM_DIRECT_COOLDOWN seconds (own IP -> the gateway exit -> a
+    residential exit; on the last step it stays there on a fresh exit).
+    False when no fallback is configured."""
+    exits = config.steam_fallback_exits()
+    if not exits:
         return False
+    step = min(_fallback_step_now() + 1, len(exits))
+    proxy = config.steam_fallback_proxy(step)
     with _fallback_lock:
         _fallback_until[threading.get_ident()] = time.time() + config.STEAM_DIRECT_COOLDOWN
+        _fallback_step[threading.get_ident()] = step
+    if len(exits) > 1:      # how often each step is refused is the number to watch
+        print(f"steam: 429, thread on fallback step {step} ({exits[step - 1]}) "
+              f"for {config.STEAM_DIRECT_COOLDOWN} s")
     store = _sessions()
     for key in [k for k in store if k.endswith("~fallback")]:
         drop_session(key)
@@ -192,26 +220,35 @@ def _enter_fallback(rotate=False):
     return True
 
 
-def _route(session_key, proxy):
+def _route(session_key, proxy, past_gateway=False):
     """(session key, proxy) for this call: a pinned proxy is used as-is,
-    otherwise the thread's fallback exit while its cooldown runs."""
-    if proxy is None and _on_fallback():
-        return session_key + "~fallback", _proxies().get("fallback") or config.steam_fallback_proxy()
+    otherwise the thread's fallback exit while its cooldown runs.
+    `past_gateway` = the last transport retry of a call: while the thread is
+    on the gateway exit step it rides a fresh exit of the next step (the
+    residential one), for that call only."""
+    step = _fallback_step_now() if proxy is None else 0
+    if step and past_gateway and _gateway_step(step):
+        return session_key + "~last", config.steam_fallback_proxy(step + 1)
+    if step:
+        return session_key + "~fallback", _proxies().get("fallback") or config.steam_fallback_proxy(step)
     return session_key, proxy
 
 
 def _request(method, url, *, params=None, data=None, headers=None, cookies=None, session_key="default",
              proxy=None, label=None, allow_redirects=True):
     """One HTTP call with transport retries (5xx / network) and the 429
-    fallback: the thread moves to a residential exit (config.
-    steam_fallback_proxy) and retries, rotating exits up to
-    FALLBACK_ROTATIONS times; a pinned `proxy` is rotated by re-creating
-    its session instead."""
+    fallback: the thread moves one fallback step down (config.
+    steam_fallback_exits: the gateway exit, then a residential exit) and
+    retries, rotating exits of the last step up to FALLBACK_ROTATIONS
+    times; a pinned `proxy` is rotated by re-creating its session instead.
+    A call the gateway keeps failing without a 429 (the gateway's own
+    errors, a timeout, 5xx) makes its last transport retry on the
+    residential exit, for that call only."""
     label = label or url
     attempt = 0
     rotations = 0
     while True:
-        key, use_proxy = _route(session_key, proxy)
+        key, use_proxy = _route(session_key, proxy, past_gateway=attempt == RETRIES)
         sess = session(key, use_proxy)
         try:
             resp = sess.request(method, url, params=params or None, data=data, headers=headers,
@@ -223,14 +260,24 @@ def _request(method, url, *, params=None, data=None, headers=None, cookies=None,
                 raise SteamUpstreamError(f"{label}: {type(e).__name__}: {e}")
             time.sleep(0.5 * attempt)
             continue
+        if key.endswith("~last"):
+            drop_session(key)            # that exit served this one call
         if resp.status_code == 429:
-            if rotations >= FALLBACK_ROTATIONS + 1:
-                raise SteamBlocked(f"HTTP 429 on {label} (per-IP rate limit, fallback exits exhausted)")
-            rotations += 1
+            # a 429 on the gateway step moves on to the residential one without
+            # using up a rotation: a call still gets as many residential exits
+            # as before the gateway stood in front of them
+            if not (proxy is None and key.endswith("~fallback") and _gateway_step(_fallback_step_now())):
+                if rotations >= FALLBACK_ROTATIONS + 1:
+                    raise SteamBlocked(f"HTTP 429 on {label} (per-IP rate limit, fallback exits exhausted)")
+                rotations += 1
             if proxy is not None:
                 drop_session(key)        # pinned exit: the caller picks a new sticky port (= a new IP)
                 raise _PinnedRateLimited(f"HTTP 429 on {label} through a pinned exit")
-            if _enter_fallback(rotate=key.endswith("~fallback")):
+            if key.endswith("~last"):
+                # the exit borrowed behind the gateway for this call's last retry was
+                # rate-limited: a fresh one of it (_route), the thread's own step stays
+                continue
+            if _enter_fallback():
                 continue
             raise SteamBlocked(f"HTTP 429 on {label} (per-IP rate limit)")
         if resp.status_code >= 500:
@@ -245,7 +292,7 @@ def _request(method, url, *, params=None, data=None, headers=None, cookies=None,
 def _json_body(resp, label):
     text = resp.text or ""
     try:
-        return json.loads(text) if text.strip() else None
+        return fastjson.loads(text) if text.strip() else None
     except ValueError:
         dump_debug("non_json", text)
         raise SteamUpstreamError(f"non-JSON body (HTTP {resp.status_code}) on {label}")
@@ -415,10 +462,30 @@ def market_json(path, params=None, not_found=None, label=None):
     return body
 
 
+def _pinned_exit(key, country, residential=False):
+    """The calling thread's exit pinned to `country`: the country's gateway
+    exit first ("gateway:de", config.STEAM_COUNTRY_EXIT), kept for the
+    thread. `residential` = that exit just drew a 429 or kept failing: a
+    fresh residential exit there, given back after STEAM_DIRECT_COOLDOWN
+    seconds so the gateway serves again."""
+    store = _proxies()
+    proxy = store.get(key)
+    if proxy is not None and time.time() >= store.get(key + "~until", float("inf")):
+        store.pop(key, None)
+        drop_session(key)
+        proxy = None
+    if proxy is None:
+        proxy = store[key] = config.steam_country_proxy(country, residential=residential)
+        store[key + "~until"] = time.time() + config.STEAM_DIRECT_COOLDOWN if residential else float("inf")
+    return proxy
+
+
 def market_action(path, method, *args, country=None, not_found=None):
     """The new market app's query-action API -> its `data` object. Prices
     follow the exit country: `country` other than config.STEAM_EGRESS_COUNTRY
-    is served through a residential exit pinned to that country."""
+    is served through an exit pinned to that country — its gateway exit
+    where one exists (since 2026-11-11), a residential exit otherwise or
+    once the gateway drew a 429 / kept failing."""
     label = f"market {path} {method}"
     country = (country or config.STEAM_EGRESS_COUNTRY or "").upper()
     params = {"q": method, "qp": json.dumps(list(args), separators=(",", ":"))}
@@ -426,9 +493,7 @@ def market_action(path, method, *args, country=None, not_found=None):
     for attempt in range(3):
         if pinned:
             key = f"market-{country}"
-            proxy = _proxies().get(key)
-            if proxy is None:
-                proxy = _proxies()[key] = config.steam_country_proxy(country)
+            proxy = _pinned_exit(key, country, residential=attempt > 0)
         else:
             key, proxy = "market-actions", None
         try:
@@ -440,6 +505,13 @@ def market_action(path, method, *args, country=None, not_found=None):
             _proxies().pop(key, None)
             if attempt == 2:
                 raise SteamBlocked(f"HTTP 429 on {label} through three {country} exits")
+        except SteamUpstreamError:
+            # the country's gateway kept failing (the gateway's own errors, a
+            # timeout, 5xx): this call once more on a residential exit there
+            if not (pinned and config.gateway_exit(proxy)) or attempt == 2:
+                raise
+            _proxies().pop(key, None)
+            drop_session(key)
     _check_status(resp, label, not_found)
     body = _json_body(resp, label)
     if not isinstance(body, dict) or "data" not in body:

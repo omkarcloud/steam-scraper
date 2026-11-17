@@ -36,6 +36,7 @@ import re
 from datetime import datetime, timezone
 
 from steam import refs
+from scraper_utils.values import to_int
 
 ASSET_CDN = "https://shared.fastly.steamstatic.com/store_item_assets/"
 STORE_CDN = "https://store.fastly.steamstatic.com/"
@@ -112,18 +113,6 @@ def bbcode_to_text(value):
     else:
         out = html_to_text(_html.escape(text, quote=False).replace("\n", "<br>"))
     return re.sub(r"\n\s*\n(?=• )", "\n", out) if out else None
-
-
-def to_int(value):
-    if isinstance(value, bool):
-        return int(value)
-    if isinstance(value, int):
-        return value
-    try:
-        text = str(value).strip().replace(",", "")
-        return int(float(text)) if text not in ("", "None") else None
-    except (TypeError, ValueError):
-        return None
 
 
 def to_float(value, digits=2):

@@ -40,11 +40,21 @@ def steam_proxy():
     return os.environ.get("STEAM_PROXY") or None
 
 
-def steam_fallback_proxy():
+def steam_fallback_proxy(*args, **kwargs):
     """The proxy a thread moves to after a 429 (None = no fallback)."""
     return os.environ.get("STEAM_FALLBACK_PROXY") or None
 
 
-def steam_country_proxy(country):
+def steam_country_proxy(country, *args, **kwargs):
     """The proxy for market prices in another country's currency."""
     return os.environ.get("STEAM_PROXY") or None
+
+
+# ---- added by the sync: defaults for a direct run ----
+def gateway_exit(exit=None):
+    return None
+
+
+def steam_fallback_exits():
+    return ()
+

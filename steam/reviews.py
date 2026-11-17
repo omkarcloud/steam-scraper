@@ -1,8 +1,15 @@
 """Steam user reviews: the review list (cursor paging, every store filter),
 the score summary and the review-history histogram — store.steampowered.com
-/appreviews and /appreviewhistogram JSON."""
+/ajaxappreviews and /appreviewhistogram JSON.
+
+Since 2026-10 (seen 2026-10-26, every exit) /appreviews/<app> 302s to the
+store front page whatever the parameters; /ajaxappreviews/<app>?json=1
+answers the same JSON (success, query_summary, reviews, cursor) and honours
+every filter and the cursor paging."""
 from steam import fetch
 from steam import parsers as P
+
+REVIEWS_PATH = "ajaxappreviews"
 
 # public -> upstream `filter`
 REVIEW_SORTS = {"recent": "recent", "updated": "updated", "helpful": "all"}
@@ -11,7 +18,7 @@ PURCHASE_TYPES = {"all": "all", "steam": "steam", "other": "non_steam_purchase"}
 
 
 def _get(game, params):
-    return fetch.store_json(f"appreviews/{game}", {"json": 1, **params}, label=f"reviews of app {game}")
+    return fetch.store_json(f"{REVIEWS_PATH}/{game}", {"json": 1, **params}, label=f"reviews of app {game}")
 
 
 def reviews(game, sort="recent", review_type="all", purchase_type="all", language="all", day_range=None,
@@ -33,6 +40,8 @@ def reviews(game, sort="recent", review_type="all", purchase_type="all", languag
     if playtime_max:
         params["playtime_filter_max"] = playtime_max
     body = _get(game, params)
+    if isinstance(body, dict) and body.get("success") == 42:
+        _require_app(game)          # ajaxappreviews' answer for an unknown app: a 404 if it is unknown
     if not isinstance(body, dict) or body.get("success") != 1:
         raise fetch.SteamUpstreamError(f"reviews of app {game}: unexpected answer")
     rows = [r for r in (P.review(x, game) for x in body.get("reviews") or []) if r]
@@ -46,7 +55,7 @@ def reviews(game, sort="recent", review_type="all", purchase_type="all", languag
 
 
 def _require_app(game):
-    """appreviews answers an unknown app with an empty 200; confirm the app exists."""
+    """The reviews JSON answers an unknown app with an empty 200; confirm the app exists."""
     body = fetch.store_json("api/appdetails", {"appids": game, "filters": "basic"})
     entry = (body or {}).get(str(game)) or {}
     if not entry.get("success"):

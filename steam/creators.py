@@ -1,6 +1,6 @@
 """Steam creators and curators: the catalogue of a developer / publisher /
 franchise store page, the top curators list, and a curator's reviews."""
-import json
+import fastjson
 import re
 from urllib.parse import quote, urlencode
 
@@ -88,7 +88,7 @@ def curators(page=1, limit=20, language=None):
     rows = []
     if match:
         try:
-            rows = [c for c in (_curator(x) for x in json.loads(match.group(1))) if c]
+            rows = [c for c in (_curator(x) for x in fastjson.loads(match.group(1))) if c]
         except ValueError:
             rows = []
     return paged_result("curators", rows[:limit], page, limit, total=P.to_int(body.get("total_count")))
